@@ -3,7 +3,11 @@
 `find-agent-key.sh` answers one question: **is a given Instana agent key still used by an `InstanaAgent` or
 `InstanaAgentRemote` in this cluster?** Use it before you rotate or revoke an agent key.
 
-It is read-only and searches all namespaces.
+For every place where the key is found, it tells you **where to change it and how**: the object, the field or secret
+data key, and a ready-to-use `kubectl edit` / `kubectl patch` / `helm upgrade` command. It also warns when a direct
+edit would be reverted because the object is managed by Helm, Argo CD, Flux or an `ExternalSecret`.
+
+The script is read-only and searches all namespaces. It never changes anything and never prints the key.
 
 ## What it checks
 
@@ -56,20 +60,44 @@ AGENT_KEY=<agent key> ./find-agent-key.sh          # CRs, keysSecret and Helm
 AGENT_KEY=<agent key> ./find-agent-key.sh --pods   # additionally list pods that consume the secret
 ```
 
-Example output:
+### Example output
+
+Every `FOUND` block is one place to change. `<NEW_KEY>` is a placeholder, replace it with your new key.
 
 ```text
 === CRs and their keysSecret (InstanaAgent, InstanaAgentRemote)
-InstanaAgentRemote ak-test-a/remote-a: keysSecret ak-test-a/ext-keys -> data.key-1 (additionalBackends[0])
+FOUND  InstanaAgentRemote ak-t/remote-t
+  where:  spec.agent.additionalBackends[0].key
+  change: kubectl edit agentsremote.instana.io remote-t -n ak-t        # set spec.agent.additionalBackends[0].key
+  or:     kubectl patch agentsremote.instana.io remote-t -n ak-t --type=json -p '[{"op":"replace","path":"/spec/agent/additionalBackends/0/key","value":"<NEW_KEY>"}]'
+  note:   managed by Flux: change it in the Git source, a direct edit is reverted
+FOUND  Secret ak-t/ext-keys (keysSecret of InstanaAgentRemote ak-t/remote-t)
+  where:  data key "key-1" (used for spec.agent.additionalBackends[0].key)
+  change: kubectl edit secret ext-keys -n ak-t        # set data.key-1 (base64) or stringData.key-1
+  or:     kubectl patch secret ext-keys -n ak-t --type=merge -p '{"stringData":{"key-1":"<NEW_KEY>"}}'
 
 === Helm releases in all namespaces (computed values: agent.key, agent.additionalBackends[].key; downloadKey ignored)
-helm release ak-helm-ns/agent-rel: agent.key
+FOUND  Helm release ak-helm-ns/agent-rel (chart instana-agent-2.2.24)
+  where:  Helm value agent.key
+  change: helm upgrade agent-rel <chart> -n ak-helm-ns --reuse-values --set 'agent.key=<NEW_KEY>'
+  note:   if the release is installed from a values file or from Git, change the value there instead
 
-=== Pods referencing the secret of a matching CR (volume / secretKeyRef / envFrom)
-pod ak-test-a/instana-agent-r-remote-a-79fc954d6c-jvstc (Running, started 2026-12-10T16:30:18Z) -> ak-test-a/ext-keys
-
-RESULT: key is IN USE (2 location(s))
+RESULT: key is IN USE (3 location(s) to change, see the FOUND blocks above; replace <NEW_KEY> with the new key)
 ```
+
+### Notes printed with a finding
+
+| Note | Meaning |
+|------|---------|
+| `managed by Helm release <ns>/<name>` | The object carries Helm ownership annotations. Change the value in the release (`helm upgrade`), a direct edit is overwritten by the next upgrade. |
+| `managed by Argo CD` / `managed by Flux` | Change it in the Git source, a direct edit is reverted. |
+| `owned by <Kind>/<name>` | The object has an owner, for example an `ExternalSecret`. Change the key at that source. |
+
+If a finding has no note, the object is not recognizably managed by a tool and a direct change is safe, but your own
+GitOps setup may still own it.
+
+If the same key is found in several places (for example in a CR and in the Helm release that created it), change every
+one of them, otherwise the old key comes back on the next reconcile or upgrade.
 
 ## Exit codes
 
@@ -86,6 +114,8 @@ If `helm` is missing, the script continues and the `RESULT` line says that Helm 
 
 - A "not found" result applies to the cluster your current kubeconfig context points to. Run it once per cluster.
 - Keys kept outside Kubernetes (GitOps repositories, Vault, External Secrets, the Instana backend itself) are not
-  searched.
+  searched. The notes above only hint at them when the object carries a recognizable marker.
+- The `helm upgrade` command needs the chart reference you installed from, which Helm does not store. The script prints
+  the installed chart name and version, but you have to fill in the chart yourself.
 - With `--pods`, a pod that references the secret may still run with an older key if the key reaches it as an
   environment variable (`useSecretMounts: false`) and the pod has not been restarted since the secret changed.
