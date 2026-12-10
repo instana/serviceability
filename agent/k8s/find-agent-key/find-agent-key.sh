@@ -4,6 +4,7 @@
 #
 
 # Is a given Instana *agent key* still used by an InstanaAgent / InstanaAgentRemote (or a Helm release)?
+# For every place where the key is found, the output says WHERE to change it and how.
 #
 # Sources of truth that are checked (download keys are never looked at):
 #   1. InstanaAgent        spec.agent.key, spec.agent.additionalBackends[].key
@@ -43,10 +44,38 @@ fi
 
 dec='def dec: if . == null then empty else (@base64d | rtrimstr("\n")) end;'
 hits=0
+found=false
 incomplete=false
 notes=""   # appended to the RESULT line, e.g. parts that were not scanned
 matched_secrets=$(mktemp)
 trap 'rm -f "$matched_secrets" "$matched_secrets.json"' EXIT
+
+# finding <title> <where> <change command> [<alternative command>]
+# The placeholder <NEW_KEY> is never replaced by the searched key.
+finding() {
+  hits=$((hits + 1))
+  found=true
+  echo "FOUND  $1"
+  echo "  where:  $2"
+  echo "  change: $3"
+  [ -z "${4:-}" ] || echo "  or:     $4"
+}
+
+# notes_for <object json>: warn if a direct edit of the object would be reverted by its owner.
+notes_for() {
+  echo "$1" | jq -r '
+    (.metadata.annotations // {}) as $a | (.metadata.labels // {}) as $l
+    | [ (if $a["meta.helm.sh/release-name"] != null
+         then "managed by Helm release \($a["meta.helm.sh/release-namespace"] // "?")/\($a["meta.helm.sh/release-name"]): change the value there (helm upgrade), a direct edit is overwritten by the next upgrade"
+         else empty end),
+        (if ($a["argocd.argoproj.io/tracking-id"] != null or $l["argocd.argoproj.io/instance"] != null)
+         then "managed by Argo CD: change it in the Git source, a direct edit is reverted" else empty end),
+        (if $l["kustomize.toolkit.fluxcd.io/name"] != null
+         then "managed by Flux: change it in the Git source, a direct edit is reverted" else empty end),
+        ((.metadata.ownerReferences // [])[]
+         | "owned by \(.kind)/\(.name): change the key at that source (e.g. the ExternalSecret and its backing store)") ][]
+    | "  note:   " + .'
+}
 
 echo "=== CRs and their keysSecret (InstanaAgent, InstanaAgentRemote)"
 for crd in agents.instana.io agentsremote.instana.io; do
@@ -62,26 +91,34 @@ for crd in agents.instana.io agentsremote.instana.io; do
     found=false
 
     # 1./2. inline keys in the CR
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      echo "$kind $ns/$name: $line"; found=true; hits=$((hits + 1))
+    while IFS=$'\t' read -r where ptr; do
+      [ -n "$where" ] || continue
+      finding "$kind $ns/$name" \
+        "$where" \
+        "$KUBECTL edit $crd $name -n $ns        # set $where" \
+        "$KUBECTL patch $crd $name -n $ns --type=json -p '[{\"op\":\"replace\",\"path\":\"$ptr\",\"value\":\"<NEW_KEY>\"}]'"
+      notes_for "$cr"
     done < <(echo "$cr" | jq -r '
-      [ (if .spec.agent.key == $ENV.AGENT_KEY then "spec.agent.key" else empty end),
-        ((.spec.agent.additionalBackends // []) | to_entries[]
-           | select(.value.key == $ENV.AGENT_KEY) | "spec.agent.additionalBackends[\(.key)].key") ][]')
+      [ (if .spec.agent.key == $ENV.AGENT_KEY then ["spec.agent.key", "/spec/agent/key"] else empty end),
+        ((.spec.agent.additionalBackends // []) | to_entries[] | select(.value.key == $ENV.AGENT_KEY)
+           | ["spec.agent.additionalBackends[\(.key)].key", "/spec/agent/additionalBackends/\(.key)/key"]) ][] | @tsv')
 
     # 3. external keys secret
     if [ -n "$ks" ]; then
       if sec=$("$KUBECTL" get secret "$ks" -n "$ns" -o json 2>/dev/null); then
-        while IFS= read -r line; do
-          [ -n "$line" ] || continue
-          echo "$kind $ns/$name: keysSecret $ns/$ks -> $line"; found=true; hits=$((hits + 1))
+        while IFS=$'\t' read -r dkey usedby; do
+          [ -n "$dkey" ] || continue
+          finding "Secret $ns/$ks (keysSecret of $kind $ns/$name)" \
+            "data key \"$dkey\" (used for $usedby)" \
+            "$KUBECTL edit secret $ks -n $ns        # set data.$dkey (base64) or stringData.$dkey" \
+            "$KUBECTL patch secret $ks -n $ns --type=merge -p '{\"stringData\":{\"$dkey\":\"<NEW_KEY>\"}}'"
+          notes_for "$sec"
         done < <({ echo "$cr"; echo "$sec"; } | jq -s -r "$dec"'
           .[0] as $cr | (.[1].data // {}) as $d
-          | [ ($d.key | dec | select(. == $ENV.AGENT_KEY) | "data.key"),
+          | [ ($d.key | dec | select(. == $ENV.AGENT_KEY) | ["key", "spec.agent.key"]),
               (($cr.spec.agent.additionalBackends // []) | keys[] as $i
                  | ($d["key-\($i + 1)"] | dec | select(. == $ENV.AGENT_KEY)
-                    | "data.key-\($i + 1) (additionalBackends[\($i)])")) ][]')
+                    | ["key-\($i + 1)", "spec.agent.additionalBackends[\($i)].key"])) ][] | @tsv')
       else
         echo "WARN $kind $ns/$name: keysSecret $ns/$ks not found or not readable" >&2
         incomplete=true
@@ -103,23 +140,26 @@ if command -v helm >/dev/null; then
     echo "WARN: 'helm list' failed, Helm releases not scanned: $releases" >&2
     incomplete=true
   else
-    while IFS=$'\t' read -r ns rel; do
+    while IFS=$'\t' read -r ns rel chart; do
       [ -n "$rel" ] || continue
       if ! values=$(helm get values "$rel" -n "$ns" -a -o json 2>&1); then
         echo "WARN: 'helm get values $rel -n $ns' failed, release not scanned: $values" >&2
         incomplete=true
         continue
       fi
-      while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        echo "helm release $ns/$rel: $line"; hits=$((hits + 1))
+      while IFS= read -r setpath; do
+        [ -n "$setpath" ] || continue
+        finding "Helm release $ns/$rel (chart $chart)" \
+          "Helm value $setpath" \
+          "helm upgrade $rel <chart> -n $ns --reuse-values --set '$setpath=<NEW_KEY>'"
+        echo "  note:   if the release is installed from a values file or from Git, change the value there instead"
       done < <(echo "$values" | jq -r '
         [ paths(scalars) as $p
           | select(getpath($p) == $ENV.AGENT_KEY)
           | ($p | map(tostring) | join(".")) as $path
           | select($path | test("^agent\\.key$|^agent\\.additionalBackends\\.[0-9]+\\.key$"))
-          | $path ][]')
-    done < <(echo "$releases" | jq -r '.[] | [.namespace, .name] | @tsv')
+          | $path | gsub("\\.(?<n>[0-9]+)(?=\\.|$)"; "[\(.n)]") ][]')
+    done < <(echo "$releases" | jq -r '.[] | [.namespace, .name, .chart] | @tsv')
   fi
 else
   echo "WARN: helm CLI not found, Helm releases cannot be scanned (CRs and keysSecrets were still checked)" >&2
@@ -152,7 +192,7 @@ fi
 echo
 # exit codes: 0 = in use, 1 = not found, 2 = setup error, 3 = not found but some lookups failed (inconclusive)
 if [ "$hits" -gt 0 ]; then
-  echo "RESULT: key is IN USE ($hits location(s))"
+  echo "RESULT: key is IN USE ($hits location(s) to change, see the FOUND blocks above; replace <NEW_KEY> with the new key)"
   exit 0
 elif $incomplete; then
   echo "RESULT: INCONCLUSIVE, key not found but some lookups failed (see WARN lines on stderr)$notes"
